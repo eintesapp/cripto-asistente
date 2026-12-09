@@ -9,8 +9,9 @@
 import { readFileSync, writeFileSync, renameSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createExchange, floorToStep, roundToTick } from './exchange.js';
-import { klines as fetchKlines, pool } from './binance.js';
+import { klines as fetchKlines, pool, HIGHER_TF } from './binance.js';
 import { MAJORS, TREND, breakoutSignal, trailingStop, trendIndicators } from './tendencia.js';
+import { analyzeSeries } from './signals.js';
 
 export const DEFAULT_CONFIG = {
   riskPct: 1.5,             // % del capital que se arriesga por operación (se ajusta al mínimo de Binance)
@@ -26,6 +27,15 @@ export const DEFAULT_CONFIG = {
   checkEveryMin: 10,        // cada cuánto revisa si cerró una vela diaria nueva
   monitorEverySec: 60,
   feePct: 0.1,
+  // Señales de día (estrategia de confluencia, la misma de la app). Menos probada que Ruptura 55.
+  intraday: true,               // /dia para encender o apagar desde Telegram
+  intradayReal: false,          // en modo REAL no propone señales de día salvo que esto sea true
+  intradayTimeframes: ['1h', '4h'],
+  intradayMinQuality: 'alta',
+  intradayEveryMin: 15,
+  intradayTtlMin: 30,           // los botones de una señal de día vencen a los 30 min
+  intradayEntryTolPct: 0.5,     // si el precio ya subió más que esto sobre la entrada, se cancela
+  intradayMaxHoldHours: 72,     // si en 3 días no tocó objetivo ni stop, vende a mercado
 };
 const fmt = (x) => (x == null || isNaN(x) ? '–' : x >= 100 ? (+x).toFixed(2) : x >= 1 ? (+x).toFixed(4) : (+x).toPrecision(4));
 const usd = (x) => `${x < 0 ? '-' : ''}${Math.abs(x).toFixed(2)} USDT`;
@@ -168,6 +178,128 @@ export function createBot({ env, config = {}, statePath = 'bot-state.json', pape
     ].join('\n');
   }
 
+  // ---------- Señales de día (con botones Sí/No) ----------
+  const intradayOn = () => cfg.intraday && !st.intradayOff && (ex.mode !== 'real' || cfg.intradayReal);
+  const qRank = { baja: 0, media: 1, alta: 2 };
+  const pctTxt = (v) => (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(1).replace('.', ',') + '%';
+  // Precio en formato chileno: 48.165,24 · 60,12 · 0,7957
+  const priceTxt = (x) => (x == null || isNaN(x) ? '–' : (+x).toLocaleString('es-CL', x >= 10 ? { maximumFractionDigits: 2, minimumFractionDigits: 2 } : x >= 1 ? { maximumFractionDigits: 3 } : { maximumSignificantDigits: 4 }));
+
+  async function intradayCycle() {
+    if (!intradayOn()) return { skipped: true };
+    const tfs = cfg.intradayTimeframes;
+    const need = [...new Set([...tfs, ...tfs.map((t) => HIGHER_TF[t])])];
+    const data = {};
+    await pool(symbols.flatMap((s) => need.map((tf) => ({ s, tf }))), async ({ s, tf }) => { (data[s] ||= {})[tf] = await klinesFn(s, tf, 300); }, 4);
+    const ok = (c) => c && !c.error && c.close && c.close.length >= 60;
+    const found = [];
+    for (const s of symbols) {
+      for (const tf of tfs) {
+        const c = data[s]?.[tf], h = data[s]?.[HIGHER_TF[tf]];
+        if (!ok(c)) continue;
+        const { signal } = analyzeSeries(c, { symbol: s, timeframe: tf, opts: { minRR: 2 } }, ok(h) ? h : null);
+        if (signal.action === 'COMPRA' && !signal.caution && qRank[signal.quality] >= qRank[cfg.intradayMinQuality]) found.push(signal);
+      }
+    }
+    let proposed = 0;
+    for (const sig of found) {
+      const key = `dia|${sig.symbol}|${sig.timeframe}|${sig.candleTime}`;
+      const busy = openTrades().some((t) => t.symbol === sig.symbol) ||
+        Object.values(st.proposals).some((p) => p.symbol === sig.symbol && p.status === 'pendiente' && now() - p.createdAt < cfg.intradayTtlMin * 60e3);
+      if (st.sent[key] || busy) continue;
+      st.sent[key] = now(); save();
+      const reason = blockedReason();
+      if (reason) { log('Señal de día sin proponer:', sig.symbol, reason); continue; }
+      await proposeIntraday(sig);
+      proposed++;
+    }
+    return { found: found.length, proposed };
+  }
+
+  async function proposeIntraday(sig) {
+    const slPct = (sig.entry - sig.sl) / sig.entry, tpPct = (sig.tp1 - sig.entry) / sig.entry;
+    let monto = '';
+    try {
+      const { capital, free } = await capitalNow();
+      const z = sizing({ capital, freeUsdt: free, slPct, minNotional: 5 });
+      monto = z.ok
+        ? `💰 Compraría: <b>${z.amount.toFixed(2)} USDT</b>${ex.mode !== 'real' ? ' (dinero virtual)' : ''}\n` +
+          `✅ Si sale bien: vendo en ${priceTxt(sig.tp1)} (${pctTxt(tpPct * 100)}) → ganas ≈ ${(z.amount * tpPct).toFixed(2)} USDT\n` +
+          `🛑 Si sale mal: vendo en ${priceTxt(sig.sl)} (${pctTxt(-slPct * 100)}) → pierdes ≈ ${(z.amount * slPct).toFixed(2)} USDT`
+        : `⚠️ Saldo insuficiente para el mínimo (${z.minAmount.toFixed(2)} USDT)`;
+    } catch (e) { monto = 'No pude leer tu saldo: ' + esc(e.message); }
+    const id = String(st.seq++);
+    st.proposals[id] = { id, strategy: 'intradia', symbol: sig.symbol, timeframe: sig.timeframe, close: sig.entry, entry: sig.entry, sl: sig.sl, tp: sig.tp1, slPct, createdAt: now(), status: 'pendiente' };
+    const porque = (sig.reasons || []).filter((r) => !/^En contra/.test(r)).slice(0, 2).map((r) => '• ' + esc(r)).join('\n');
+    const msg = await send(
+      `🟢 <b>Oportunidad de compra: ${sig.symbol.replace(/USDT$/, '')}</b> · ${ex.mode === 'real' ? '💰 REAL' : '📝 PAPEL'}\n` +
+      `💵 Precio ahora: <b>${priceTxt(sig.entry)} USDT</b>\n` +
+      `${monto}\n\n` +
+      `📊 Por qué (gráfico de ${sig.timeframe}):\n${porque}\n\n` +
+      `⏱ Responde en ${cfg.intradayTtlMin} min. Si dices Sí, compro y pongo la venta de protección.\n` +
+      `<i>Señal de día: estrategia menos probada que Ruptura 55. No es asesoría financiera.</i>`,
+      [[{ text: '✅ Sí, comprar', callback_data: `buy:${id}` }, { text: '❌ No', callback_data: `skip:${id}` }]]);
+    st.proposals[id].messageId = msg?.result?.message_id;
+    save();
+  }
+
+  async function executeIntraday(p) {
+    const t = now();
+    if (t - p.createdAt > cfg.intradayTtlMin * 60e3) return { ok: false, msg: '⌛ Pasaron más de ' + cfg.intradayTtlMin + ' min: la oportunidad venció. Espera la próxima.' };
+    if (!intradayOn()) return { ok: false, msg: '⛔ Las señales de día no están activas en este modo.' };
+    const reason = blockedReason();
+    if (reason) return { ok: false, msg: '⛔ ' + reason };
+    const ref = await realPrice(p.symbol);
+    if (ref > p.entry * (1 + cfg.intradayEntryTolPct / 100)) return { ok: false, msg: `❌ Cancelado: el precio ya subió a ${priceTxt(ref)} (llegaste tarde a esta oportunidad).` };
+    if (ref <= p.sl * 1.002) return { ok: false, msg: `❌ Cancelado: el precio ya bajó a ${priceTxt(ref)}, cerca del nivel de protección.` };
+    const slPct = (ref - p.sl) / ref;
+    const f = await ex.filters(p.symbol);
+    if (f.status !== 'TRADING') return { ok: false, msg: `❌ ${p.symbol} no se puede operar ahora (${f.status}).` };
+    const { capital, free } = await capitalNow();
+    const z = sizing({ capital, freeUsdt: free, slPct, minNotional: f.minNotional });
+    if (!z.ok) return { ok: false, msg: `❌ Saldo insuficiente: tienes ${free.toFixed(2)} USDT libres y el mínimo es ${z.minAmount.toFixed(2)} USDT.` };
+    const buy = await ex.marketBuy(p.symbol, z.amount.toFixed(2));
+    const qty = +buy.executedQty, quote = +buy.cummulativeQuoteQty, avg = quote / qty;
+    const feeBase = (buy.fills || []).filter((x) => x.commissionAsset === f.base).reduce((s, x) => s + +x.commission, 0);
+    const sellQty = floorToStep(qty - feeBase, f.stepSize);
+    const tr = {
+      id: p.id, strategy: 'intradia', timeframe: p.timeframe, symbol: p.symbol, base: f.base, status: 'abierta', openedAt: t,
+      buyQuote: quote, qty: sellQty, avg, k: avg / ref, refEntry: ref, stopReal: p.sl, tpReal: p.tp, stopPrice: null, stopOrderId: null,
+    };
+    st.trades.push(tr); save();
+    try { await placeStop(tr, p.sl); }
+    catch (e) {
+      await send(`⚠️ <b>Compré ${p.symbol} pero NO pude poner la venta de protección</b>\n${esc(e.message)}\n¿Vender ahora?`, [[{ text: '🔻 Vender ahora', callback_data: `close:${tr.id}` }]]);
+      return { ok: true, msg: `Compra hecha (${sellQty} ${f.base}), pero falló la protección.` };
+    }
+    return { ok: true, msg: `✅ <b>Compré ${f.base}</b> (${ex.mode === 'real' ? '💰 REAL' : '📝 PAPEL'})\n${sellQty} ${f.base} a ${priceTxt(avg)} = ${quote.toFixed(2)} USDT\n🎯 Vendo con ganancia si llega a ${priceTxt(p.tp)}\n🛑 Vendo para proteger si baja a ${priceTxt(tr.stopPrice)}\nTe aviso cuando se cierre. Con /estado ves cómo va.` };
+  }
+
+  async function monitorIntraday() {
+    for (const tr of st.trades.filter((t) => t.status === 'abierta' && t.strategy === 'intradia')) {
+      let p;
+      try { p = await realPrice(tr.symbol); } catch { continue; }
+      if (p >= tr.tpReal) await send(`🎯 <b>${tr.symbol.replace(/USDT$/, '')} llegó al objetivo</b>\n` + await closeTrade(tr, 'objetivo alcanzado'));
+      else if (now() - tr.openedAt > cfg.intradayMaxHoldHours * 3600e3) await send(`⏰ <b>${tr.symbol.replace(/USDT$/, '')}</b>: pasaron ${cfg.intradayMaxHoldHours} h sin llegar al objetivo ni al stop.\n` + await closeTrade(tr, 'tiempo máximo'));
+    }
+  }
+
+  // ---------- Mercado ahora (lenguaje simple) ----------
+  async function marketText() {
+    const want = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT'];
+    const res = await fetchFn(`https://data-api.binance.vision/api/v3/ticker/24hr?symbols=${encodeURIComponent(JSON.stringify(want))}`);
+    if (!res.ok) throw new Error('No pude leer los precios');
+    const rows = await res.json();
+    const lines = rows.map((r) => {
+      const ch = +r.priceChangePercent;
+      return `${ch >= 1 ? '🟢' : ch <= -1 ? '🔴' : '⚪'} ${r.symbol.replace(/USDT$/, '')}: <b>${priceTxt(+r.lastPrice)}</b> USDT (${pctTxt(ch)} en 24 h)`;
+    });
+    const avg = rows.reduce((s, r) => s + +r.priceChangePercent, 0) / rows.length;
+    const tono = avg >= 2 ? 'subiendo con fuerza 📈' : avg >= 0.3 ? 'subiendo un poco' : avg <= -2 ? 'bajando con fuerza 📉' : avg <= -0.3 ? 'bajando un poco' : 'tranquilo, sin dirección clara';
+    return `📊 <b>Mercado ahora</b>\n${lines.join('\n')}\n\nEn general hoy está <b>${tono}</b>.\n` +
+      `Señales de día: ${intradayOn() ? '🟢 activas (reviso cada ' + cfg.intradayEveryMin + ' min)' : '⚪ apagadas (/dia para encender)'}`;
+  }
+
   async function propose(sig, { test = false } = {}) {
     let est = '';
     try {
@@ -192,6 +324,7 @@ export function createBot({ env, config = {}, statePath = 'bot-state.json', pape
 
   // ---------- Compra confirmada ----------
   async function executeBuy(p) {
+    if (p.strategy === 'intradia') return executeIntraday(p);
     const t = now();
     if (t - p.createdAt > cfg.proposalTtlHours * 3600e3) return { ok: false, msg: '⌛ La propuesta venció. Espera la próxima señal.' };
     const reason = blockedReason();
@@ -274,7 +407,10 @@ export function createBot({ env, config = {}, statePath = 'bot-state.json', pape
       await send(`⚠️ El stop de ${tr.symbol} fue cancelado fuera del bot. La posición quedó SIN protección.`, [[{ text: '🔻 Vender ahora', callback_data: `close:${tr.id}` }, { text: '🛡️ Poner stop de nuevo', callback_data: `restop:${tr.id}` }]]);
     }
   }
-  async function monitor() { for (const tr of st.trades.filter((t) => t.status === 'abierta' && t.strategy === 'ruptura55')) await checkTrade(tr); }
+  async function monitor() {
+    for (const tr of st.trades.filter((t) => t.status === 'abierta')) await checkTrade(tr);
+    await monitorIntraday();
+  }
 
   function finish(tr, sellQuote, why) {
     tr.status = 'cerrada'; tr.closedAt = now(); tr.exit = why;
@@ -335,6 +471,12 @@ export function createBot({ env, config = {}, statePath = 'bot-state.json', pape
     if (text.startsWith('/pausa')) { st.paused = true; save(); await send('⏸️ Bot en pausa: no propondrá compras. Las operaciones abiertas siguen con su stop y el stop se seguirá subiendo.'); }
     else if (text.startsWith('/reanudar')) { st.paused = false; save(); await send('▶️ Bot activo.'); }
     else if (text.startsWith('/estado') || text.startsWith('/start')) await send(await statusText());
+    else if (text.startsWith('/mercado')) { try { await send(await marketText()); } catch (e) { await send('❌ ' + esc(e.message)); } }
+    else if (text.startsWith('/dia')) {
+      if (ex.mode === 'real' && !cfg.intradayReal) { await send('⛔ En modo REAL las señales de día están desactivadas por seguridad. Se prueban primero en PAPEL.'); return; }
+      st.intradayOff = !st.intradayOff; save();
+      await send(st.intradayOff ? '⚪ Señales de día <b>apagadas</b>. Sigue la revisión de las 21:00.' : `🟢 Señales de día <b>encendidas</b>: reviso cada ${cfg.intradayEveryMin} min y te pregunto Sí/No.`);
+    }
     else if (text.startsWith('/cerrar')) {
       const o = st.trades.filter((x) => ['abierta', 'sin-stop'].includes(x.status));
       if (!o.length) await send('No tienes operaciones abiertas.');
@@ -353,7 +495,7 @@ export function createBot({ env, config = {}, statePath = 'bot-state.json', pape
       const { execFileSync } = await import('node:child_process');
       try { const out = execFileSync('git', ['pull', '--ff-only'], { encoding: 'utf8', timeout: 60e3 }); await send('🔄 ' + esc(out.trim()) + '\nReiniciando…'); setTimeout(() => process.exit(0), 1000); }
       catch (e) { await send('❌ No pude actualizar: ' + esc(e.message)); }
-    } else await send('Comandos: /estado · /revisar · /cerrar · /pausa · /reanudar' + (ex.mode !== 'real' ? ' · /prueba' : ''));
+    } else await send('Comandos:\n/mercado → precios de ahora\n/estado → saldo y operaciones abiertas\n/dia → encender o apagar señales de día\n/revisar → revisión diaria ahora\n/cerrar → vender una operación abierta\n/pausa · /reanudar' + (ex.mode !== 'real' ? '\n/prueba → compra de prueba' : ''));
   }
 
   async function statusText() {
@@ -384,7 +526,7 @@ export function createBot({ env, config = {}, statePath = 'bot-state.json', pape
     }
   }
 
-  return { cfg, state: st, dailyCycle, monitor, handleUpdate, poll, executeBuy, closeTrade, exchange: ex, send, statusText, sizing };
+  return { cfg, state: st, dailyCycle, intradayCycle, proposeIntraday, marketText, monitor, handleUpdate, poll, executeBuy, closeTrade, exchange: ex, send, statusText, sizing };
 }
 
 // ---------- Ejecución continua ----------
@@ -400,9 +542,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const bot = createBot({ env, config, statePath: `bot-state-${mode}.json`, log: (...a) => console.log(new Date().toISOString(), ...a) });
   const safe = (name, fn) => async () => { try { await fn(); } catch (e) { console.error(new Date().toISOString(), name, e.message); } };
   await bot.exchange.syncTime().catch((e) => console.error('Hora de Binance:', e.message));
-  await bot.send(`🤖 Bot v2 iniciado (${bot.exchange.mode === 'real' ? '💰 REAL' : bot.exchange.mode === 'papel' ? '📝 PAPEL' : '🧪 TESTNET'}) · estrategia Ruptura 55 en diario.\nRevisa el mercado cada día después de las 21:00 (cierre diario). Escribe /estado.`);
+  await bot.send(`🤖 Bot v2 iniciado (${bot.exchange.mode === 'real' ? '💰 REAL' : bot.exchange.mode === 'papel' ? '📝 PAPEL' : '🧪 TESTNET'}) · estrategia Ruptura 55 en diario.\nRevisa el mercado cada día después de las 21:00 (cierre diario) y, si están activas, busca señales de día cada ${bot.cfg.intradayEveryMin} min. Escribe /mercado o /estado.`);
   setInterval(safe('ciclo diario', bot.dailyCycle), bot.cfg.checkEveryMin * 60e3);
   setInterval(safe('monitor', bot.monitor), bot.cfg.monitorEverySec * 1e3);
+  setInterval(safe('señales de día', bot.intradayCycle), bot.cfg.intradayEveryMin * 60e3);
   setInterval(safe('hora', bot.exchange.syncTime), 3600e3);
   safe('monitor', bot.monitor)();
   safe('ciclo diario', bot.dailyCycle)();

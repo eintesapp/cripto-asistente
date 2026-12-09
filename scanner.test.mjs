@@ -1,12 +1,15 @@
 // Prueba de punta a punta del escáner con un Binance simulado (sin red).
 // Ejecutar: node scanner.test.mjs
-import { cp, mkdtemp, readFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const dir = await mkdtemp(join(tmpdir(), 'scan-'));
 for (const p of ['scan.mjs', 'scan.js', 'binance.js', 'signals.js', 'indicators.js', 'config.json', 'package.json']) await cp(new URL('./' + p, import.meta.url), join(dir, p), { recursive: true });
+// La prueba revisa los mensajes aunque en config.json estén apagados
+const cfgPrueba = JSON.parse(await readFile(join(dir, 'config.json'), 'utf8'));
+await writeFile(join(dir, 'config.json'), JSON.stringify({ ...cfgPrueba, telegram: true }));
 
 const MS = { '15m': 9e5, '1h': 36e5, '4h': 144e5, '1d': 864e5, '5m': 3e5 };
 let seed = 3; const rand = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);

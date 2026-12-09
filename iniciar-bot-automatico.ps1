@@ -8,11 +8,12 @@
 $ErrorActionPreference = 'Continue'
 $carpeta = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $carpeta
-$log = Join-Path $carpeta 'bot-log.txt'
+$log = Join-Path $carpeta 'bot-log.txt'              # lo que escribe el bot
+$logLanzador = Join-Path $carpeta 'lanzador-log.txt' # lo que escribe este lanzador (archivo aparte: el bot mantiene abierto el suyo)
 
 function Escribir($texto) {
   $linea = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $texto
-  Add-Content -Path $log -Value $linea -Encoding UTF8
+  Add-Content -Path $logLanzador -Value $linea -Encoding UTF8
 }
 
 function BotCorriendo {

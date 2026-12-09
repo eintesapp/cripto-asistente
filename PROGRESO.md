@@ -2,7 +2,7 @@
 
 > Si abres un chat nuevo con Claude, pega el enlace del repositorio (https://github.com/eintesapp/cripto-asistente) y di: "lee PROGRESO.md y continuemos". Con este archivo se retoma todo.
 
-Última actualización: 18 de noviembre de 2026 · versión 2.7
+Última actualización: 9 de diciembre de 2026 · versión 2.8
 
 ## Qué es
 Asistente de trading personal para Binance (uso propio, no comercial por ahora):
@@ -25,7 +25,8 @@ Asistente de trading personal para Binance (uso propio, no comercial por ahora):
 - [ ] Subir la versión 2.6.1 a GitHub (falta tu confirmación y entrar con la cuenta eintesapp)
 - [x] **Reinicio automático** (16 nov): tarea "Eintes Robot" del Programador de tareas abre `iniciar-bot-automatico.ps1` al iniciar sesión; si el bot se cae lo reabre en 1 min (más espera si se cae seguido); nunca abre dos bots; pide a Windows no suspenderse mientras corre. Registro en `bot-log.txt`. Para apagar: `detener-bot.bat`.
 - [x] **Resumen diario 21:00 en Telegram** (18 nov): aunque no haya señal, el bot dice cuántas criptos revisó, cuántas están sobre su media 200 y las 3 más cercanas a dar señal. También con /revisar.
-- [x] **Escáner de día encendido** (18 nov): GitHub Actions cada 15 min, solo alertas de calidad "alta" (1h/4h/1d). Es la estrategia antigua de confluencia: alertas informativas, el bot NO compra con ellas.
+- [x] **Señales de día con botones Sí/No** (9 dic): el bot revisa cada 15 min las 20 criptos en 1h y 4h (estrategia de confluencia, calidad alta). Mensaje simple: precio, cuánto ganas o pierdes y botones. Vence en 30 min. Al decir Sí compra, pone stop y vende sola al llegar al objetivo (o a las 72 h). Solo en PAPEL: en REAL queda bloqueado hasta autorizarlo (`intradayReal`). Comandos nuevos: /mercado y /dia.
+- [x] El escáner de GitHub sigue guardando datos para la app, pero ya **no manda mensajes** (`config.json` → `telegram: false`), para no duplicar ni confundir.
 - [ ] Ajustes de energía que debo hacer yo: no suspender con la tapa cerrada / enchufado, e iniciar sesión tras reinicios de Windows
 - [ ] Pasar el bot a una tablet Android con Termux (24/7)
 - [ ] Revisar resultados del modo papel antes de decidir dinero real
@@ -48,6 +49,7 @@ Bot v2 (Ruptura 55 diario): riesgo 1,5% por operación, orden entre 6 y 15 USDT,
 - La lista de traders vive solo en el teléfono: usar **Traders → Respaldo de la lista** y guardar el texto.
 
 ## Historial de cambios
+- **2.8 (9 dic 2026):** señales de día con Sí/No en el bot (solo papel), /mercado, /dia; escáner de GitHub sin mensajes; precios en formato chileno; el lanzador anota en `lanzador-log.txt`. Al 9 dic: 3 semanas sin señales Ruptura 55 (mercado bajista, BTC ~48.000), saldo papel 48,18 USDT. El PC perdió internet varias madrugadas (suspensión).
 - **2.7 (18 nov 2026):** resumen diario en Telegram; escáner de día reactivado (calidad alta). Mercado al 18 nov: solo 2 de 20 criptos sobre su media 200 → sin señales Ruptura 55 por ahora. Saldo papel 48,18 de 50 USDT (2 compras de prueba /prueba en SOL, ambas al stop).
 - **2.6.2 (16 nov 2026):** inicio y reinicio automático del bot en Windows, protección contra dos bots, `detener-bot.bat`.
 - **2.6.1 (16 nov 2026):** GitHub recibe el bot v2 Ruptura 55 (antes tenía el bot antiguo 1h/4h). Pruebas corregidas para la estructura plana del repositorio y para Windows/Termux (sin `/tmp`). Las 3 pruebas pasan.

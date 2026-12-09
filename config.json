@@ -1,4 +1,6 @@
 {
+  "_nota": "telegram: false = el escáner de GitHub no envía mensajes; las señales con botones Sí/No las envía el bot.",
+  "telegram": false,
   "topN": 30,
   "extraSymbols": [],
   "alertTimeframes": [
