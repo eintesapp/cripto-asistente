@@ -20,6 +20,7 @@ const fmt = (x) => (x == null ? '-' : x >= 100 ? x.toFixed(2) : x >= 1 ? x.toFix
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 async function telegram(text) {
+  if (cfg.telegram === false) { console.log('[Telegram desactivado en config.json: los avisos con botones los envía el bot]'); return; }
   if (!TG_TOKEN || !TG_CHAT) { console.log('[Telegram no configurado]\n' + text + '\n'); return; }
   const res = await fetch(`https://api.telegram.org/bot${TG_TOKEN}/sendMessage`, {
     method: 'POST', headers: { 'content-type': 'application/json' },

@@ -201,4 +201,60 @@ rmSync(T('bot-v2-c.json'), { force: true });
 updates.push({ update_id: uid++, message: { text: '/prueba', chat: { id: 777 } } }); await real.poll(); assert.match(last(), /solo funciona en modo TESTNET/);
 ok('/prueba está desactivado en modo real');
 
+// ---------- Señales de día ----------
+bx.usdt = 50; bx.sol = 0; bx.orders = {}; bx.price = 120; bx.real = 156;
+const d = createBot({ env, statePath: T('bot-v2-d.json'), fetchFn, now, klinesFn, log: () => {}, config: { symbols: SYMS } });
+rmSync(T('bot-v2-d.json'), { force: true });
+const clickD = async (data) => { updates.push({ update_id: uid++, callback_query: { id: 'q', data, message: { message_id: 1, text: 'x', chat: { id: 777 } } } }); await d.poll(); };
+const senal = { symbol: 'SOLUSDT', timeframe: '1h', action: 'COMPRA', quality: 'alta', entry: 156, sl: 151.32, tp1: 162.24, candleTime: clock, reasons: ['EMAs alineadas al alza', 'Volumen alto', 'En contra: RSI alto'] };
+
+// 16. Mensaje simple con botones
+await d.proposeIntraday(senal);
+const msgD = sent.at(-1);
+assert.match(msgD.text, /Oportunidad de compra: SOL/); assert.match(msgD.text, /Precio ahora/); assert.match(msgD.text, /Si sale bien/); assert.match(msgD.text, /Si sale mal/);
+assert.doesNotMatch(msgD.text, /En contra/);
+const idD = Object.keys(d.state.proposals).at(-1);
+assert.equal(msgD.reply_markup.inline_keyboard[0][0].callback_data, `buy:${idD}`);
+ok('Señal de día: mensaje simple (precio, cuánto gano o pierdo) con botones Sí/No');
+
+// 17. Sí → compra y pone la protección en el nivel de la señal
+await clickD(`buy:${idD}`);
+const trD = d.state.trades.find((t) => t.id === idD);
+assert.ok(trD && trD.strategy === 'intradia' && trD.status === 'abierta', last());
+assert.match(last(), /Compré SOL/); assert.ok(Math.abs(trD.stopReal - 151.32) < 1e-9); assert.equal(trD.tpReal, 162.24);
+ok(`Al tocar Sí compra y pone el stop (${trD.stopPrice})`);
+
+// 18. Llega al objetivo → vende y avisa
+bx.real = 163; await d.monitor();
+assert.equal(trD.status, 'cerrada'); assert.equal(trD.exit, 'objetivo alcanzado'); assert.match(last(), /llegó al objetivo/);
+ok('Cuando llega al objetivo, vende y avisa');
+
+// 19. Vence a los 30 minutos
+bx.real = 156;
+await d.proposeIntraday({ ...senal, candleTime: clock + 1 });
+const idV = Object.keys(d.state.proposals).at(-1);
+clock += 31 * 60e3; await clickD(`buy:${idV}`);
+assert.match(last(), /venció/); assert.equal(d.state.trades.filter((t) => t.id === idV).length, 0);
+ok('Si respondes después de 30 min, no compra');
+
+// 20. Llegaste tarde: el precio ya subió
+await d.proposeIntraday({ ...senal, candleTime: clock + 2 });
+const idT = Object.keys(d.state.proposals).at(-1);
+bx.real = 158; await clickD(`buy:${idT}`);
+assert.match(last(), /llegaste tarde/);
+ok('Si el precio ya subió mucho desde la señal, cancela');
+
+// 21. En modo REAL no hay señales de día (salvo que se autorice)
+const dr = createBot({ env: { ...env, BINANCE_MODE: 'real' }, statePath: T('bot-v2-e.json'), fetchFn, now, klinesFn, log: () => {}, config: { symbols: SYMS } });
+rmSync(T('bot-v2-e.json'), { force: true });
+assert.equal((await dr.intradayCycle()).skipped, true);
+updates.push({ update_id: uid++, message: { text: '/dia', chat: { id: 777 } } }); await dr.poll(); assert.match(last(), /desactivadas por seguridad/);
+ok('En modo REAL las señales de día están bloqueadas');
+
+// 22. /dia apaga y enciende
+updates.push({ update_id: uid++, message: { text: '/dia', chat: { id: 777 } } }); await d.poll(); assert.match(last(), /apagadas/);
+assert.equal((await d.intradayCycle()).skipped, true);
+updates.push({ update_id: uid++, message: { text: '/dia', chat: { id: 777 } } }); await d.poll(); assert.match(last(), /encendidas/);
+ok('/dia apaga y enciende las señales de día');
+
 console.log(`\n${n} pruebas del bot v2 OK`);
